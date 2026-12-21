@@ -76,12 +76,20 @@ verify `adpc-muse watcher status` shows running=true.
 `/etc` resets on VM replacement, so the systemd system unit can vanish
 while home persists. Every hook run, before the pending-events decision:
 
-1. Read `state/desired.json` and watcher pid liveness.
+1. Read `state/desired.json` and watcher pid liveness. Liveness means
+   the recorded pid is a live process whose cmdline is the watcher —
+   a bare pid proves nothing after VM replacement, because home
+   persists and the new VM can reuse the stale pid for an unrelated
+   process.
 2. `desired=running` + watcher dead → revive locally, zero quota:
    `adpc-muse install` (restores `/etc` unit + enable), then
    `systemctl start adpc-muse-watcher`, else `adpc-muse watcher start`.
-   Success + no pending events = `silent`. Attempts throttled to once per
-   10 minutes (`state/hook-restart-attempt.json`;
+   Revival is verified strictly: the recorded pid must differ from the
+   pre-restart pid and be a live watcher process. A verification
+   failure retries once immediately in the same tick and clears the
+   throttle stamp so the next tick retries too. Success + no pending
+   events = `silent`. Attempts throttled to once per
+   3 minutes (`state/hook-restart-attempt.json`;
    `ADPC_MUSE_HOOK_FORCE_RESTART=1` bypasses, for tests).
 3. Revival failure → `wake` with `watcher_dead` payload (above).
 4. `desired=stopped` → never revive. `adpc-muse watcher stop` saves the

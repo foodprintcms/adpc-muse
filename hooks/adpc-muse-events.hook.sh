@@ -31,28 +31,40 @@ if [[ -f "$DESIRED_FILE" ]]; then
     desired="$(jq -r '.desired // "stopped"' "$DESIRED_FILE" 2>/dev/null || echo stopped)"
 fi
 
+# A pid alone proves nothing after VM replacement: home persists, so
+# watcher.json can hold a stale pid that the new VM has reused for an
+# unrelated process (pids recycle in the same ~1700 range each boot).
+# Only a live process whose cmdline is the watcher counts as alive.
+pid_is_watcher() {
+    local pid="$1"
+    [[ -n "$pid" ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    [[ -r "/proc/$pid/cmdline" ]] || return 1
+    tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q "adpc-muse.*watcher"
+}
+
 watcher_alive=0
 watcher_pid=""
 if [[ -f "$WATCHER_FILE" ]]; then
     watcher_pid="$(jq -r '.pid // empty' "$WATCHER_FILE" 2>/dev/null || true)"
-    if [[ -n "$watcher_pid" ]] && kill -0 "$watcher_pid" 2>/dev/null; then
-        if [[ ! -r "/proc/$watcher_pid/cmdline" ]] || tr '\0' ' ' <"/proc/$watcher_pid/cmdline" | grep -q "adpc-muse.*watcher"; then
-            watcher_alive=1
-        fi
+    if pid_is_watcher "$watcher_pid"; then
+        watcher_alive=1
     fi
 fi
 
 restarted=0
 restart_error=""
 if [[ "$desired" == "running" && "$watcher_alive" -eq 0 ]]; then
-    # Throttle revival attempts/wakes to once per 10 minutes so a
+    # Throttle revival attempts/wakes to once per 3 minutes so a
     # persistently broken watcher cannot burn quota every hook tick.
+    # (Was 600s: with the VM awake only a few minutes per hour, a
+    # failed revival then wasted the whole hour's poll.)
     now_epoch="$(date +%s)"
     last_attempt=0
     if [[ -f "$ATTEMPT_FILE" ]]; then
         last_attempt="$(jq -r '.attemptedAtEpoch // 0' "$ATTEMPT_FILE" 2>/dev/null || echo 0)"
     fi
-    if [[ $((now_epoch - last_attempt)) -lt 600 && "${ADPC_MUSE_HOOK_FORCE_RESTART:-}" != "1" ]]; then
+    if [[ $((now_epoch - last_attempt)) -lt 180 && "${ADPC_MUSE_HOOK_FORCE_RESTART:-}" != "1" ]]; then
         log "adpc-muse: watcher dead, desired=running, revival throttled" \
             "$(jq -cn --argjson last "$last_attempt" '{lastAttemptEpoch:$last}')"
     else
@@ -62,31 +74,52 @@ if [[ "$desired" == "running" && "$watcher_alive" -eq 0 ]]; then
             && mv "$ATTEMPT_FILE.tmp" "$ATTEMPT_FILE"
         log "adpc-muse: watcher dead, desired=running, attempting local revival" \
             "$(jq -cn --arg pid "${watcher_pid:-}" '{oldPid:$pid}')"
-        "$BIN" install >/dev/null 2>&1 || true
-        if systemctl start adpc-muse-watcher.service >/dev/null 2>&1; then
-            restarted=1
-        elif "$BIN" watcher start >/dev/null 2>&1; then
-            restarted=1
-        else
-            restart_error="systemctl start and adpc-muse watcher start both failed"
-        fi
-        if [[ "$restarted" -eq 1 ]]; then
-            # Foreground start runs doctor first (~seconds) before writing
-            # its pid; poll up to 15s instead of declaring failure at 1s.
-            new_pid=""
-            for _ in $(seq 1 15); do
-                new_pid="$(jq -r '.pid // empty' "$WATCHER_FILE" 2>/dev/null || true)"
-                if [[ -n "$new_pid" ]] && kill -0 "$new_pid" 2>/dev/null; then break; fi
-                sleep 1
-            done
-            if [[ -n "$new_pid" ]] && kill -0 "$new_pid" 2>/dev/null; then
-                watcher_alive=1
-                log "adpc-muse: watcher revived locally" \
-                    "$(jq -cn --arg pid "$new_pid" '{newPid:$pid}')"
+        # Up to two attempts in this tick: a verification failure (e.g.
+        # the start produced no watcher) retries immediately instead of
+        # waiting out the throttle while the VM falls back asleep.
+        for attempt in 1 2; do
+            restarted=0
+            restart_error=""
+            "$BIN" install >/dev/null 2>&1 || true
+            if systemctl start adpc-muse-watcher.service >/dev/null 2>&1; then
+                restarted=1
+            elif "$BIN" watcher start >/dev/null 2>&1; then
+                restarted=1
             else
-                restarted=0
-                restart_error="restart command succeeded but no live watcher pid recorded"
+                restart_error="systemctl start and adpc-muse watcher start both failed"
             fi
+            if [[ "$restarted" -eq 1 ]]; then
+                # Foreground start runs doctor first (~seconds) before
+                # writing its pid; poll up to 15s instead of declaring
+                # failure at 1s. Verification is strict: the recorded
+                # pid must differ from the stale pre-restart pid AND be
+                # a live watcher process. kill -0 alone false-positives
+                # on pid reuse after VM replacement (oldPid == newPid).
+                new_pid=""
+                for _ in $(seq 1 15); do
+                    new_pid="$(jq -r '.pid // empty' "$WATCHER_FILE" 2>/dev/null || true)"
+                    if [[ -n "$new_pid" && "$new_pid" != "$watcher_pid" ]] && pid_is_watcher "$new_pid"; then break; fi
+                    sleep 1
+                done
+                if [[ -n "$new_pid" && "$new_pid" != "$watcher_pid" ]] && pid_is_watcher "$new_pid"; then
+                    watcher_alive=1
+                    log "adpc-muse: watcher revived locally" \
+                        "$(jq -cn --arg pid "$new_pid" --argjson attempt "$attempt" '{newPid:$pid, attempt:$attempt}')"
+                    break
+                else
+                    restarted=0
+                    restart_error="restart command succeeded but no new live watcher pid recorded (oldPid=${watcher_pid:-none} newPid=${new_pid:-none})"
+                    log "adpc-muse: revival verification failed" \
+                        "$(jq -cn --arg old "${watcher_pid:-}" --arg new "${new_pid:-}" --argjson attempt "$attempt" '{oldPid:$old, newPid:$new, attempt:$attempt}')"
+                fi
+            fi
+            if [[ "$attempt" -eq 1 ]]; then sleep 2; fi
+        done
+        if [[ "$watcher_alive" -eq 0 ]]; then
+            # Verification/start failed: do not let the throttle block
+            # the next tick's retry. The watcher_dead wake below still
+            # fires once for this tick.
+            rm -f "$ATTEMPT_FILE"
         fi
     fi
 fi
